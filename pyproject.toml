@@ -1,0 +1,23 @@
+[project]
+name = "act-mini"
+version = "0.1.0"
+description = "Minimal single-file ACT (Action Chunking Transformer) in JAX"
+requires-python = ">=3.11"
+dependencies = [
+    "jax>=0.4.35",
+    "flax>=0.10",
+    "optax>=0.2.4",
+    "numpy",
+    "pyarrow",
+    "av>=12",
+    "huggingface_hub",
+    "safetensors",
+    "wandb",
+]
+
+[project.optional-dependencies]
+cuda = ["jax[cuda12]>=0.4.35"]
+sim = ["gym-aloha"]
+
+[tool.uv]
+package = false
