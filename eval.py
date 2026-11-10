@@ -1,17 +1,21 @@
 """Evaluate a trained act-mini policy in the ALOHA MuJoCo sim (gym-aloha).
 
     MUJOCO_GL=egl python eval.py --run-dir runs/transfer_cube --episodes 50
+    mjpython eval.py --run-dir runs/transfer_cube --episodes 5 --viewer      # macOS, live MuJoCo viewer
 """
 
 import os
+import sys
 
-os.environ.setdefault("MUJOCO_GL", "egl")
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("MUJOCO_GL", "egl")
 
 import argparse
 import json
 import time
 from pathlib import Path
 
+import av
 import gym_aloha  # noqa: F401  (registers the envs)
 import gymnasium as gym
 import numpy as np
@@ -49,8 +53,22 @@ class TemporalEnsembler:
         return action
 
 
-def run_episode(env, predict, cameras, seed, n_action_steps, ensemble_coeff, chunk_size):
+def write_video(path: Path, frames: list, fps: int) -> None:
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("libx264", rate=fps)
+        stream.height, stream.width = frames[0].shape[:2]
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": "20"}
+        for frame in frames:
+            out.mux(stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")))
+        out.mux(stream.encode())
+
+
+def run_episode(env, predict, cameras, seed, n_action_steps, ensemble_coeff, chunk_size, record=False, viewer=None):
     obs, _ = env.reset(seed=seed)
+    dt = 1.0 / env.metadata.get("render_fps", 50)
+    t_next = time.time()
+    frames = [obs["pixels"]["top"]] if record else None
     queue, ensembler = [], TemporalEnsembler(ensemble_coeff, chunk_size) if ensemble_coeff is not None else None
     success, max_reward, done = False, 0.0, False
     while not done:
@@ -63,10 +81,18 @@ def run_episode(env, predict, cameras, seed, n_action_steps, ensemble_coeff, chu
                 queue = list(predict(state, images)[0][:n_action_steps])
             action = queue.pop(0)
         obs, reward, terminated, truncated, info = env.step(action)
+        if record:
+            frames.append(obs["pixels"]["top"])
+        if viewer is not None:
+            if not viewer.is_running():
+                raise KeyboardInterrupt
+            viewer.sync()
+            t_next += dt
+            time.sleep(max(0.0, t_next - time.time()))
         max_reward = max(max_reward, float(reward))
         success = success or bool(info.get("is_success", False))
         done = terminated or truncated
-    return success, max_reward
+    return success, max_reward, frames
 
 
 def main():
@@ -77,6 +103,8 @@ def main():
     p.add_argument("--temporal-ensemble", type=float, default=None, help="e.g. 0.01: query every step and ensemble")
     p.add_argument("--max-steps", type=int, default=400)
     p.add_argument("--seed", type=int, default=1000)
+    p.add_argument("--video", type=int, default=0, help="save MP4s of the first N episodes to <run-dir>/videos")
+    p.add_argument("--viewer", action="store_true", help="show rollouts live in the MuJoCo viewer (macOS: run with mjpython)")
     p.add_argument("--wandb-project", default=None, help="log the result into the training run's wandb run")
     args = p.parse_args()
 
@@ -87,15 +115,40 @@ def main():
     predict = load_policy(run_dir)
     env = gym.make(ENVS[repo_id], obs_type="pixels_agent_pos", max_episode_steps=args.max_steps)
 
+    viewer = None
+    if args.viewer:
+        import mujoco
+        import mujoco.viewer
+
+        physics = env.unwrapped._env.physics
+        renderer = mujoco.Renderer(physics.model.ptr, 480, 640)
+
+        def render(height=480, width=640, camera_id=-1, **_):  # dm_control's GLFW renderer can't run under mjpython
+            renderer.update_scene(physics.data.ptr, camera=camera_id)
+            return renderer.render().copy()
+
+        physics.render = render
+        viewer = mujoco.viewer.launch_passive(physics.model.ptr, physics.data.ptr)
+
     successes, rewards, t0 = [], [], time.time()
     for i in range(args.episodes):
-        ok, r = run_episode(env, predict, meta["cameras"], args.seed + i, args.n_action_steps,
-                            args.temporal_ensemble, meta["config"]["chunk_size"])
+        record = i < args.video
+        try:
+            ok, r, frames = run_episode(env, predict, meta["cameras"], args.seed + i, args.n_action_steps,
+                                        args.temporal_ensemble, meta["config"]["chunk_size"], record, viewer)
+        except KeyboardInterrupt:
+            print("stopped (viewer closed)")
+            break
+        if record:
+            (run_dir / "videos").mkdir(exist_ok=True)
+            write_video(run_dir / "videos" / f"ep{i:03d}_{'success' if ok else 'fail'}.mp4", frames, 50)
         successes.append(ok)
         rewards.append(r)
         print(f"episode {i:>3}  success {int(ok)}  max_reward {r:.0f}  running success {np.mean(successes):.2f}",
               flush=True)
 
+    if not successes:
+        return
     result = {
         "step": meta.get("step"),
         "episodes": args.episodes,

@@ -40,6 +40,13 @@ MUJOCO_GL=egl uv run python eval.py --run-dir runs/transfer_cube --episodes 50 \
     --n-action-steps 1 --temporal-ensemble 0.01                                                    # temporal ensembling
 ```
 
+Watch it live in the MuJoCo viewer (macOS needs `mjpython`), or save MP4s:
+
+```bash
+.venv/bin/mjpython eval.py --run-dir runs/transfer_cube --episodes 5 --viewer
+python eval.py --run-dir runs/transfer_cube --episodes 10 --video 3        # -> runs/transfer_cube/videos/*.mp4
+```
+
 The script rolls the policy out in `gym_aloha` (400-step episodes) and reports the success rate. Results go to
 `<run-dir>/eval_*.json`, and into the training run's wandb summary if you pass `--wandb-project`.
 
