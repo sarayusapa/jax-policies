@@ -1,4 +1,4 @@
-"""Evaluate a trained act-mini policy in the ALOHA MuJoCo sim (gym-aloha).
+"""Evaluate a trained policy in the ALOHA MuJoCo sim (gym-aloha).
 
     MUJOCO_GL=egl python eval.py --run-dir runs/transfer_cube --episodes 50
     mjpython eval.py --run-dir runs/transfer_cube --episodes 5 --viewer      # macOS, live MuJoCo viewer
@@ -15,53 +15,16 @@ import json
 import time
 from pathlib import Path
 
-import av
 import gym_aloha  # noqa: F401  (registers the envs)
 import gymnasium as gym
 import numpy as np
 
-from act import load_policy
+from policy import ObsHistory, TemporalEnsembler, chunk_length, load_policy, write_video
 
 ENVS = {
     "lerobot/aloha_sim_transfer_cube_human": "gym_aloha/AlohaTransferCube-v0",
     "lerobot/aloha_sim_insertion_human": "gym_aloha/AlohaInsertion-v0",
 }
-
-
-class TemporalEnsembler:
-    """ACT's temporal ensembling: average all overlapping chunk predictions, w_i = exp(-coeff * i), i=0 oldest."""
-
-    def __init__(self, coeff: float, chunk_size: int):
-        self.w = np.exp(-coeff * np.arange(chunk_size))
-        self.W = np.cumsum(self.w)
-        self.buf, self.count = None, None
-
-    def update(self, actions: np.ndarray) -> np.ndarray:
-        if self.buf is None:
-            self.buf, self.count = np.zeros_like(actions), np.zeros(actions.shape[0], int)
-        S = actions.shape[0]
-        c = self.count[:, None]
-        idx = np.minimum(c, S - 1)
-        old_sum = np.where(c > 0, self.buf * self.W[np.maximum(c - 1, 0)], 0.0)
-        self.buf = (old_sum + actions * self.w[idx]) / self.W[idx]
-        self.count = np.minimum(self.count + 1, S)
-        action = self.buf[0].copy()
-        self.buf = np.roll(self.buf, -1, axis=0)
-        self.buf[-1] = 0.0
-        self.count = np.roll(self.count, -1)
-        self.count[-1] = 0
-        return action
-
-
-def write_video(path: Path, frames: list, fps: int) -> None:
-    with av.open(str(path), "w") as out:
-        stream = out.add_stream("libx264", rate=fps)
-        stream.height, stream.width = frames[0].shape[:2]
-        stream.pix_fmt = "yuv420p"
-        stream.options = {"crf": "20"}
-        for frame in frames:
-            out.mux(stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")))
-        out.mux(stream.encode())
 
 
 def run_episode(env, predict, cameras, seed, n_action_steps, ensemble_coeff, chunk_size, record=False, viewer=None):
@@ -70,15 +33,15 @@ def run_episode(env, predict, cameras, seed, n_action_steps, ensemble_coeff, chu
     t_next = time.time()
     frames = [obs["pixels"]["top"]] if record else None
     queue, ensembler = [], TemporalEnsembler(ensemble_coeff, chunk_size) if ensemble_coeff is not None else None
+    history = ObsHistory(predict.n_obs_steps)
     success, max_reward, done = False, 0.0, False
     while not done:
-        state = obs["agent_pos"][None]
-        images = [obs["pixels"][cam.split(".")[-1]][None] for cam in cameras]
+        history.push(obs["agent_pos"][None], [obs["pixels"][cam.split(".")[-1]][None] for cam in cameras])
         if ensembler is not None:
-            action = ensembler.update(predict(state, images)[0])
+            action = ensembler.update(predict(*history.get())[0])
         else:
             if not queue:
-                queue = list(predict(state, images)[0][:n_action_steps])
+                queue = list(predict(*history.get())[0][:n_action_steps])
             action = queue.pop(0)
         obs, reward, terminated, truncated, info = env.step(action)
         if record:
@@ -105,6 +68,8 @@ def main():
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--video", type=int, default=0, help="save MP4s of the first N episodes to <run-dir>/videos")
     p.add_argument("--viewer", action="store_true", help="show rollouts live in the MuJoCo viewer (macOS: run with mjpython)")
+    p.add_argument("--sampler", default=None, choices=["ddpm", "ddim"], help="diffusion policies: override the sampler")
+    p.add_argument("--sampler-steps", type=int, default=None, help="diffusion policies: denoising steps, e.g. 10 with ddim")
     p.add_argument("--wandb-project", default=None, help="log the result into the training run's wandb run")
     args = p.parse_args()
 
@@ -112,7 +77,7 @@ def main():
     meta = json.loads((run_dir / "meta.json").read_text())
     train_args = json.loads((run_dir / "train_args.json").read_text()) if (run_dir / "train_args.json").exists() else {}
     repo_id = train_args.get("repo_id", "lerobot/aloha_sim_transfer_cube_human")
-    predict = load_policy(run_dir)
+    predict = load_policy(run_dir, sampler=args.sampler, sampler_steps=args.sampler_steps)
     env = gym.make(ENVS[repo_id], obs_type="pixels_agent_pos", max_episode_steps=args.max_steps)
 
     viewer = None
@@ -135,7 +100,7 @@ def main():
         record = i < args.video
         try:
             ok, r, frames = run_episode(env, predict, meta["cameras"], args.seed + i, args.n_action_steps,
-                                        args.temporal_ensemble, meta["config"]["chunk_size"], record, viewer)
+                                        args.temporal_ensemble, chunk_length(meta), record, viewer)
         except KeyboardInterrupt:
             print("stopped (viewer closed)")
             break
@@ -160,6 +125,8 @@ def main():
     }
     print(json.dumps(result, indent=2))
     tag = f"te{args.temporal_ensemble}" if args.temporal_ensemble is not None else f"chunk{args.n_action_steps}"
+    if args.sampler:
+        tag += f"_{args.sampler}{args.sampler_steps or ''}"
     (run_dir / f"eval_{tag}.json").write_text(json.dumps(result, indent=2))
 
     if args.wandb_project and (run_dir / "wandb_id").exists():

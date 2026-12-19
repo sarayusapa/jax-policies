@@ -1,6 +1,6 @@
-"""Minimal single-file ACT (Action Chunking Transformer) in JAX/Flax.
+"""ACT (Action Chunking Transformer, Zhao et al. 2023) in JAX/Flax: model + training.
 
-Trains on a LeRobot-format (v3.0) dataset from the Hugging Face Hub.
+Trains on a LeRobot-format (v3.0) dataset from the Hugging Face Hub, or an ABC-130k export (data.py).
 Default: lerobot/aloha_sim_transfer_cube_human (50 sim demos, 1 camera, 14-dim actions).
 
     python act.py --out-dir runs/transfer_cube --cache-dir /var/tmp/$USER/act-mini
@@ -20,7 +20,6 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
-import av
 import flax.linen as nn
 import flax.serialization
 import flax.struct
@@ -28,13 +27,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pyarrow as pa
-import pyarrow.parquet as pq
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import hf_hub_download
 from safetensors.numpy import load_file
 
-IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
-IMAGENET_STD = np.array([0.229, 0.224, 0.225], np.float32)
+from data import IMAGENET_MEAN, IMAGENET_STD, AbcDataset, Dataset, resize_rgb
 
 
 # ----------------------------------------------------------------------------- config
@@ -60,106 +56,7 @@ class Config:
     grad_clip: float = 10.0
 
 
-# ----------------------------------------------------------------------------- data
-
-
-def _column(table: pa.Table, name: str) -> np.ndarray:
-    col = table[name].combine_chunks()
-    if pa.types.is_list(col.type) or pa.types.is_large_list(col.type) or pa.types.is_fixed_size_list(col.type):
-        return np.asarray(col.flatten()).reshape(len(col), -1)
-    return np.asarray(col)
-
-
-def _decode_camera(root: Path, info: dict, cam: str, ep_meta: pa.Table, episode: np.ndarray,
-                   frame_index: np.ndarray, out_path: Path) -> None:
-    fps = info["fps"]
-    h, w, _ = info["features"][cam]["shape"]
-    meta = {
-        int(e): (int(c), int(f), float(t))
-        for e, c, f, t in zip(
-            _column(ep_meta, "episode_index"),
-            _column(ep_meta, f"videos/{cam}/chunk_index"),
-            _column(ep_meta, f"videos/{cam}/file_index"),
-            _column(ep_meta, f"videos/{cam}/from_timestamp"),
-        )
-    }
-    wanted = defaultdict(dict)
-    for row, (e, fi) in enumerate(zip(episode, frame_index)):
-        chunk, file, t0 = meta[int(e)]
-        wanted[(chunk, file)][round(t0 * fps) + int(fi)] = row
-
-    tmp_path = out_path.with_suffix(".tmp.npy")
-    frames = np.lib.format.open_memmap(tmp_path, mode="w+", dtype=np.uint8, shape=(len(episode), h, w, 3))
-    for (chunk, file), rows in wanted.items():
-        video = root / info["video_path"].format(video_key=cam, chunk_index=chunk, file_index=file)
-        remaining, last = len(rows), max(rows)
-        with av.open(str(video)) as container:
-            stream = container.streams.video[0]
-            stream.thread_type = "AUTO"
-            for frame in container.decode(stream):
-                k = round(frame.time * fps)
-                if k in rows:
-                    frames[rows[k]] = frame.to_ndarray(format="rgb24")
-                    remaining -= 1
-                if remaining == 0 or k >= last:
-                    break
-        if remaining:
-            raise RuntimeError(f"{video}: {remaining} frames not found")
-        print(f"  decoded {len(rows)} frames from {video.name}", flush=True)
-    frames.flush()
-    del frames
-    tmp_path.rename(out_path)
-
-
-class Dataset:
-    def __init__(self, repo_id: str, cache_dir: str, n_episodes: int | None = None):
-        cache = Path(cache_dir).expanduser()
-        root = Path(snapshot_download(repo_id, repo_type="dataset", cache_dir=cache / "hf"))
-        info = json.loads((root / "meta/info.json").read_text())
-        self.fps = info["fps"]
-        self.cameras = [k for k, v in info["features"].items() if v["dtype"] == "video"]
-
-        table = pa.concat_tables([pq.read_table(p) for p in sorted(root.glob("data/*/*.parquet"))])
-        table = table.sort_by("index")
-        episode = _column(table, "episode_index")
-        keep = np.isin(episode, np.unique(episode)[:n_episodes]) if n_episodes else np.ones(len(episode), bool)
-        episode = episode[keep]
-        frame_index = _column(table, "frame_index")[keep]
-        state = _column(table, "observation.state")[keep].astype(np.float32)
-        action = _column(table, "action")[keep].astype(np.float32)
-
-        self.stats = {
-            "state_mean": state.mean(0), "state_std": state.std(0),
-            "action_mean": action.mean(0), "action_std": action.std(0),
-        }
-        self.state = (state - self.stats["state_mean"]) / (self.stats["state_std"] + 1e-8)
-        self.action = (action - self.stats["action_mean"]) / (self.stats["action_std"] + 1e-8)
-
-        _, starts, counts = np.unique(episode, return_index=True, return_counts=True)
-        self.episode_end = np.repeat(starts + counts, counts)
-        self.n_episodes, self.n_frames = len(starts), len(episode)
-
-        ep_meta = pa.concat_tables([pq.read_table(p) for p in sorted(root.glob("meta/episodes/*/*.parquet"))])
-        frames_dir = cache / "frames" / repo_id.replace("/", "__")
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        self.frames = {}
-        for cam in self.cameras:
-            path = frames_dir / f"{cam}_{self.n_episodes}ep.npy"
-            if not path.exists():
-                print(f"decoding {cam} -> {path}", flush=True)
-                _decode_camera(root, info, cam, ep_meta, episode, frame_index, path)
-            self.frames[cam] = np.load(path, mmap_mode="r")
-
-    def sample(self, rng: np.random.Generator, batch_size: int, chunk_size: int) -> dict:
-        idx = np.sort(rng.integers(0, self.n_frames, batch_size))
-        end = self.episode_end[idx][:, None]
-        steps = idx[:, None] + np.arange(chunk_size)
-        return {
-            "observation.state": self.state[idx],
-            "images": [np.asarray(self.frames[cam][idx]) for cam in self.cameras],
-            "action": self.action[np.minimum(steps, end - 1)],
-            "action_is_pad": steps >= end,
-        }
+# ----------------------------------------------------------------------------- batches
 
 
 def batch_iterator(ds: Dataset, batch_size: int, chunk_size: int, seed: int, n_threads: int = 4):
@@ -275,12 +172,12 @@ class ACT(nn.Module):
     cfg: Config
 
     @nn.compact
-    def __call__(self, batch: dict, train: bool):
+    def __call__(self, batch: dict, train: bool, deterministic: bool | None = None):
         c = self.cfg
         D = c.dim_model
         state = batch["observation.state"]
         B = state.shape[0]
-        det = not train
+        det = (not train) if deterministic is None else deterministic
         normal1 = nn.initializers.normal(1.0)
 
         if train:
@@ -403,17 +300,42 @@ def make_train_step(cfg: Config, model: ACT):
     return train_step
 
 
-def save_checkpoint(out_dir: Path, state: TrainState, cfg: Config, stats: dict, cameras: list[str]) -> None:
+def make_eval_step(cfg: Config, model: ACT, head: int):
+    """Validation metrics. `l1` is the full train-mode loss's L1 (VAE encoder on, no dropout) and comparable to
+    train/l1; `l1_infer` is what the policy does at test time (z = 0) and `l1_infer_head` covers only the first
+    `head` actions of the chunk, the ones that get executed."""
+
+    def masked_l1(pred, batch, k):
+        err = jnp.abs(batch["action"][:, :k] - pred[:, :k])
+        valid = (~batch["action_is_pad"][:, :k])[..., None].astype(err.dtype)
+        return (err * valid).sum() / jnp.maximum(valid.sum() * err.shape[-1], 1.0)
+
+    @jax.jit
+    def eval_step(state: TrainState, batch: dict, rng):
+        variables = {"params": state.params, "frozen": state.frozen}
+        pred_tr, (mu, logvar) = model.apply(variables, batch, train=True, deterministic=True, rngs={"latent": rng})
+        _, m = act_loss(cfg, pred_tr, mu, logvar, batch)
+        pred = model.apply(variables, batch, train=False)[0]
+        return {"l1": m["l1"], "kld": m["kld"], "l1_infer": masked_l1(pred, batch, cfg.chunk_size),
+                "l1_infer_head": masked_l1(pred, batch, head)}
+
+    return eval_step
+
+
+def save_checkpoint(out_dir: Path, state: TrainState, cfg: Config, ds) -> None:
     tmp = out_dir / "checkpoint.msgpack.tmp"
     tmp.write_bytes(flax.serialization.to_bytes(jax.device_get(state)))
     tmp.rename(out_dir / "checkpoint.msgpack")
-    meta = {"config": dataclasses.asdict(cfg), "cameras": cameras, "step": int(state.step),
-            "stats": {k: v.tolist() for k, v in stats.items()}}
+    meta = {"config": dataclasses.asdict(cfg), "cameras": ds.cameras, "image_size": list(ds.image_size),
+            "state_names": ds.state_names, "fps": ds.fps, "step": int(state.step), "task": getattr(ds, "task", None),
+            "stats": {k: v.tolist() for k, v in ds.stats.items()}}
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2))
 
 
 def load_policy(out_dir: str):
-    """Returns predict(state (B, Ds) raw, images list of (B, H, W, 3) uint8) -> (B, chunk, A) raw actions."""
+    """Returns predict(state (B, Ds) raw, images list of (B, H, W, 3) uint8) -> (B, chunk, A) raw actions.
+    Images are resized to the training resolution; predict.meta holds the run's meta.json.
+    For a run of either policy use policy.load_policy, which dispatches on meta.json."""
     out = Path(out_dir)
     meta = json.loads((out / "meta.json").read_text())
     cfg = Config(**meta["config"])
@@ -426,20 +348,38 @@ def load_policy(out_dir: str):
     def _predict(state, images):
         return model.apply(variables, {"observation.state": state, "images": images}, train=False)[0]
 
+    h, w = meta.get("image_size") or (None, None)
+
     def predict(state, images):
         s = (np.asarray(state, np.float32) - stats["state_mean"]) / (stats["state_std"] + 1e-8)
+        if h is not None:
+            images = [np.stack([resize_rgb(im, h, w) for im in np.asarray(batch)]) for batch in images]
         a = np.asarray(_predict(s, [np.asarray(im) for im in images]))
         return a * (stats["action_std"] + 1e-8) + stats["action_mean"]
 
+    predict.meta = meta
+    predict.n_obs_steps = 1
     return predict
+
+
+# ----------------------------------------------------------------------------- main
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--repo-id", default="lerobot/aloha_sim_transfer_cube_human")
+    p.add_argument("--abc-dir", default=None, help="train on an ABC-130k sim export instead (dir holding train/)")
+    p.add_argument("--workers", type=int, default=8, help="video-decoding processes for --abc-dir")
+    p.add_argument("--val-episodes", type=int, default=0,
+                   help="LeRobot datasets: hold out the last N episodes for validation (ABC uses its val/ split)")
+    p.add_argument("--val-every", type=int, default=2_000)
+    p.add_argument("--val-batches", type=int, default=64)
+    p.add_argument("--val-head", type=int, default=15, help="chunk prefix scored by val/l1_infer_head")
     p.add_argument("--cache-dir", default=os.environ.get("ACT_CACHE", "~/.cache/act-mini"))
     p.add_argument("--out-dir", default="runs/act")
     p.add_argument("--episodes", type=int, default=None, help="use only the first N episodes (for quick tests)")
+    p.add_argument("--cameras", default=None, help="comma-separated camera keys or suffixes, e.g. camera1,camera2")
+    p.add_argument("--image-size", default=None, help="HxW to resize frames to at decode time, e.g. 240x320")
     p.add_argument("--steps", type=int, default=100_000)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--lr", type=float, default=1e-5)
@@ -454,15 +394,28 @@ def main():
     args = p.parse_args()
 
     print("jax devices:", jax.devices(), flush=True)
-    ds = Dataset(args.repo_id, args.cache_dir, args.episodes)
-    print(f"dataset: {ds.n_episodes} episodes, {ds.n_frames} frames, cameras={ds.cameras}", flush=True)
+    cameras = args.cameras.split(",") if args.cameras else None
+    image_size = tuple(int(v) for v in args.image_size.lower().split("x")) if args.image_size else None
+    val_ds = None
+    if args.abc_dir:
+        ds = AbcDataset(args.abc_dir, args.episodes, image_size)
+        if (Path(args.abc_dir).expanduser() / "val").is_dir():
+            val_ds = AbcDataset(args.abc_dir, None, image_size, split="val", stats=ds.stats)
+    else:
+        ds = Dataset(args.repo_id, args.cache_dir, args.episodes, cameras, image_size, args.val_episodes)
+        val_ds = ds if args.val_episodes else None
+    print(f"dataset: {ds.n_episodes} episodes, {ds.n_frames} frames, cameras={ds.cameras}, "
+          f"image {ds.image_size[0]}x{ds.image_size[1]}", flush=True)
 
     cfg = Config(state_dim=ds.state.shape[1], action_dim=ds.action.shape[1], n_cameras=len(ds.cameras),
                  chunk_size=args.chunk_size, lr=args.lr)
     model = ACT(cfg)
     rng = jax.random.PRNGKey(args.seed)
     rng, init_rng = jax.random.split(rng)
-    batches = batch_iterator(ds, args.batch_size, cfg.chunk_size, args.seed)
+    if args.abc_dir:
+        batches = ds.batches(args.batch_size, cfg.chunk_size, args.seed, n_workers=args.workers)
+    else:
+        batches = batch_iterator(ds, args.batch_size, cfg.chunk_size, args.seed)
     state = create_train_state(cfg, model, next(batches), init_rng, pretrained=not args.no_pretrained)
     n_params = sum(x.size for x in jax.tree_util.tree_leaves(state.params))
     print(f"trainable params: {n_params / 1e6:.1f}M", flush=True)
@@ -485,6 +438,23 @@ def main():
                          dir=str(out_dir), config={**dataclasses.asdict(cfg), **vars(args)})
 
     train_step = make_train_step(cfg, model)
+    eval_step = make_eval_step(cfg, model, args.val_head)
+    val_set = val_ds.val_batches(args.val_batches, args.batch_size, cfg.chunk_size) if val_ds is not None else []
+    if val_set:
+        n_val = sum(len(b["observation.state"]) for b in val_set)
+        print(f"validation: {n_val} fixed samples, every {args.val_every} steps", flush=True)
+
+    def validate(step):
+        sums = defaultdict(float)
+        for b in val_set:
+            for k, v in eval_step(state, b, jax.random.PRNGKey(0)).items():
+                sums[k] += float(v)
+        m = {k: v / len(val_set) for k, v in sums.items()}
+        print(f"val  {step:>7}  l1 {m['l1']:.4f}  kld {m['kld']:.4f}  l1_infer {m['l1_infer']:.4f}  "
+              f"l1_infer_head {m['l1_infer_head']:.4f}", flush=True)
+        if run:
+            run.log({f"val/{k}": v for k, v in m.items()}, step=step)
+
     t0, start = time.time(), int(state.step)
     for step in range(start, args.steps):
         rng, step_rng = jax.random.split(rng)
@@ -498,8 +468,10 @@ def main():
                   f"grad {m['grad_norm']:.2f}  {rate:.1f} it/s", flush=True)
             if run:
                 run.log({**{f"train/{k}": v for k, v in m.items()}, "train/it_per_s": rate}, step=step + 1)
+        if val_set and ((step + 1) % args.val_every == 0 or step + 1 == args.steps):
+            validate(step + 1)
         if (step + 1) % args.save_every == 0 or step + 1 == args.steps:
-            save_checkpoint(out_dir, state, cfg, ds.stats, ds.cameras)
+            save_checkpoint(out_dir, state, cfg, ds)
             print(f"saved checkpoint at step {step + 1} -> {out_dir}", flush=True)
     if run:
         run.finish()

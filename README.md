@@ -1,69 +1,69 @@
-# act-mini
+# jax-policies
 
-ACT (Action Chunking Transformer, [Zhao et al. 2023](https://arxiv.org/abs/2304.13705)) in one file of JAX/Flax.
-It trains on LeRobot-format (v3.0) datasets from the Hugging Face Hub. The default dataset is the ALOHA
-sim cube-transfer task: `lerobot/aloha_sim_transfer_cube_human`.
+Robot-learning policies from LeRobot, rewritten from scratch in JAX/Flax.
+
+| Policy | Paper | Training | JAX port + guide |
+|---|---|---|---|
+| **ACT**: Action Chunking Transformer | [Zhao et al. 2023](https://arxiv.org/abs/2304.13705) | `act.py` | `learn/act/` |
+| **Diffusion Policy** | [Chi et al. 2023](https://arxiv.org/abs/2303.04137) | `diffusion.py` | `learn/diffusion/` (matches LeRobot numerically, 30/30 checks) |
+
+Both policies train on the same data:
+- LeRobot v3.0 datasets from the Hugging Face Hub (ALOHA transfer-cube, SO-101 pick-cube).
+- ABC-130k sim exports ("throw bottles in bin").
+
+The eval scripts run either policy.
 
 ## Setup
 
 ```bash
-uv sync --extra cuda      # Linux + NVIDIA GPU
-uv sync                   # CPU only (e.g. macOS)
+uv sync --extra cuda               # Linux + NVIDIA GPU
+uv sync                            # CPU only (macOS)
+uv sync --extra sim                # + gym_aloha for eval.py
 ```
 
 ## Train
 
 ```bash
+# ACT on ALOHA transfer-cube (LeRobot defaults: batch 8, lr 1e-5, chunk 100, 100k steps)
 uv run python act.py --out-dir runs/transfer_cube --cache-dir /var/tmp/$USER/act-mini
-```
 
-- The first run downloads the dataset (~70 MB) and decodes the video once into a uint8 cache.
-  That's 20,000 frames × 480×640×3, about 18 GB, stored under `--cache-dir`. Later runs reuse it.
-- The ResNet18 backbone starts from torchvision's ImageNet weights (`timm/resnet18.tv_in1k`).
-- The defaults match LeRobot's ACT: batch 8, lr 1e-5, chunk 100, KL weight 10, 100k steps.
-- A checkpoint is saved to `<out-dir>/checkpoint.msgpack` every 5k steps. Continue a run with `--resume`.
-- Quick test: `--episodes 2 --steps 20 --log-every 5`.
+# Diffusion Policy on the same data (horizon 64, 2 obs steps, 32 executed actions, 100 DDPM steps)
+uv run python diffusion.py --out-dir runs/dp_transfer_cube --image-size 240x320 --cache-dir /var/tmp/$USER/act-mini
 
-## Log to Weights & Biases
-
-```bash
-export WANDB_API_KEY=...        # or keep it in .wandb_key (gitignored) and: export WANDB_API_KEY=$(cat .wandb_key)
-uv run python act.py --out-dir runs/transfer_cube --wandb-project act-mini
+# Either policy on ABC-130k (uses the export's val/ split for validation)
+uv run python diffusion.py --abc-dir /path/to/abc/data --out-dir runs/dp_abc_bottles --workers 12
 ```
 
 ## Evaluate in sim
 
 ```bash
-uv sync --extra cuda --extra sim
-MUJOCO_GL=egl uv run python eval.py --run-dir runs/transfer_cube --episodes 50                     # action chunking
-MUJOCO_GL=egl uv run python eval.py --run-dir runs/transfer_cube --episodes 50 \
-    --n-action-steps 1 --temporal-ensemble 0.01                                                    # temporal ensembling
+# ALOHA: ACT with action chunking, then with temporal ensembling
+MUJOCO_GL=egl uv run python eval.py --run-dir runs/transfer_cube --episodes 50
+MUJOCO_GL=egl uv run python eval.py --run-dir runs/transfer_cube --episodes 50 --n-action-steps 1 --temporal-ensemble 0.01
+
+# ALOHA: Diffusion Policy with 100-step DDPM (default), or 10-step DDIM (~10x faster)
+MUJOCO_GL=egl uv run python eval.py --run-dir runs/dp_transfer_cube --episodes 50
+MUJOCO_GL=egl uv run python eval.py --run-dir runs/dp_transfer_cube --episodes 50 --sampler ddim --sampler-steps 10
+
+# ABC (needs a clone of amazon-far/abc with sim assets); watch live on macOS with mjpython
+.venv/bin/mjpython eval_abc.py --run-dir runs/abc_bottles_v2 --abc-repo ../abc --worlds 3 --viewer --temporal-ensemble 0.01
+
+# ABC open-loop: predicted vs recorded actions on val episodes
+uv run python openloop_abc.py --run-dir runs/abc_bottles_v2 --abc-dir /path/to/abc/data
 ```
 
-Watch it live in the MuJoCo viewer (macOS needs `mjpython`), or save MP4s:
-
-```bash
-.venv/bin/mjpython eval.py --run-dir runs/transfer_cube --episodes 5 --viewer
-python eval.py --run-dir runs/transfer_cube --episodes 10 --video 3        # -> runs/transfer_cube/videos/*.mp4
-```
-
-The script rolls the policy out in `gym_aloha` (400-step episodes) and reports the success rate. Results go to
-`<run-dir>/eval_*.json`, and into the training run's wandb summary if you pass `--wandb-project`.
+Viewing and saving results:
+- `--viewer` opens the MuJoCo viewer (on macOS, run with `mjpython`).
+- `--video N` saves MP4s of the first N episodes to `<run-dir>/videos/`.
+- Results are written to `<run-dir>/eval_<tag>.json`, which overwrites any earlier result with the same tag.
 
 ## Use a trained policy
 
 ```python
-from act import load_policy
-predict = load_policy("runs/transfer_cube")
-actions = predict(state, [top_image])   # state (B, 14) raw, image (B, 480, 640, 3) uint8 -> (B, 100, 14) raw actions
+from policy import ObsHistory, chunk_length, load_policy
+
+predict = load_policy("runs/dp_transfer_cube", sampler="ddim", sampler_steps=10)   # or an ACT run
+history = ObsHistory(predict.n_obs_steps)            # ACT: 1, diffusion: 2 (t-1, t)
+history.push(state, [top_image])                     # state (B, 14) raw, image (B, H, W, 3) uint8
+actions = predict(*history.get())                    # (B, chunk_length(predict.meta), 14) raw actions
 ```
-
-## Layout
-
-The model, data and training are all in `act.py`. `eval.py` is the optional sim rollout:
-
-- **data:** parquet + AV1 video → normalized state/action arrays and a memory-mapped frame cache, sampled with
-  padded action chunks
-- **model:** ResNet18 (frozen BN) → transformer encoder (latent, state and image tokens) → decoder with 100 learned
-  queries → action head. A CVAE encoder over (state, action chunk) is used during training only.
-- **training:** masked L1 + 10·KL, AdamW, grad clip 10, jitted train step

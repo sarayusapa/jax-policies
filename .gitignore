@@ -5,3 +5,4 @@ __pycache__/
 *.log
 wandb/
 .wandb_key
+docs/CONTEXT.md
